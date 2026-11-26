@@ -32,7 +32,8 @@ async function tg(env, method, body) {
 async function send(env, chatId, text, topicId) {
   const body = { chat_id: chatId, text };
   if (topicId) body.message_thread_id = Number(topicId);
-  return tg(env, "sendMessage", body);
+  const res = await tg(env, "sendMessage", body);
+  return res && res.ok ? res.result : null; // { message_id, ... }
 }
 
 function parseCsv(text) {
@@ -185,8 +186,11 @@ async function reuSendJob(env, dry = false, dateOverride) {
   const text = buildReuMessage(plan);
   if (!text) return `РЭУ: на ${dateStr} бригад с адресами нет — не отправляю`;
   if (dry) return `[dry-run] ${dateStr} → chat ${chat || "не задан"}:\n${text}`;
-  await send(env, chat, text, env.REU_TOPIC_ID);
+  const sent = await send(env, chat, text, env.REU_TOPIC_ID);
   await env.CONFIG_KV.put(`reu_msg:${dateStr}`, text, { expirationTtl: 432000 });
+  if (sent && sent.message_id) {
+    await env.CONFIG_KV.put(`reu_msgid:${dateStr}`, String(sent.message_id), { expirationTtl: 432000 });
+  }
   return `reu ok ${dateStr}`;
 }
 
@@ -392,7 +396,10 @@ async function processUpdate(env, msg) {
   if (!text) return; // стикеры, фото и прочее — не запоминаем
   await saveMessage(env, msg);
   const mentioned = text.toLowerCase().includes("@" + (env.BOT_USERNAME || "Vafikk_bot").toLowerCase());
-  if (mentioned || (await isReplyToBot(env, msg))) {
+  const replyingToBot = await isReplyToBot(env, msg);
+  // служебные ответы («1», «тест») на сообщения бота не порождают ИИ-ответ
+  if (replyingToBot && ["1", "тест", "."].includes(text.toLowerCase())) return;
+  if (mentioned || replyingToBot) {
     await answerQuestion(env, msg);
     return;
   }
@@ -429,6 +436,18 @@ async function handleCmd(env, msg) {
     const dateStr = /^\d{2}\.\d{2}\.\d{4}$/.test(argDate) ? argDate : (reuTargetDate(tz) || dateStrIn(tz, 0));
     const plan = await getPlan(env, dateStr);
     return reply(buildReuMessage(plan) || `РЭУ: на ${dateStr} бригад с адресами нет`);
+  }
+  if (cmd === "/delreu") {
+    // удалить сообщение РЭУ за дату (по умолчанию — актуальную для сегодня)
+    const tz = env.TIMEZONE || "Asia/Novokuznetsk";
+    const argDate = text.split(/\s/).slice(1).join(" ").trim();
+    const dateStr = /^\d{2}\.\d{2}\.\d{4}$/.test(argDate) ? argDate : reuTargetDate(tz);
+    if (!dateStr) return reply("Выходной — сообщение не отправлялось");
+    const mid = await env.CONFIG_KV.get(`reu_msgid:${dateStr}`);
+    if (!mid) return reply(`Нет сохранённого номера сообщения на ${dateStr}`);
+    const r = await tg(env, "deleteMessage", { chat_id: Number(env.REU_CHAT_ID), message_id: Number(mid) });
+    await env.CONFIG_KV.delete(`reu_msgid:${dateStr}`);
+    return reply(r && r.ok ? `Удалил сообщение на ${dateStr}` : `Не смог удалить: ${(r && r.description) || "ошибка"}`);
   }
   if (cmd === "/chatid") {
     return reply(`chat ${chatId}${topic ? ` topic ${topic}` : ""}`);
@@ -515,6 +534,15 @@ export default {
         const e = await loadEnv(env);
         // отвечаем Telegram мгновенно, вся работа — в фоне (иначе ретраи вебхука задвоят ответы)
         ctx.waitUntil(processUpdate(e, msg).catch(err => console.error("processUpdate:", err)));
+        // запоминаем номер пересланного оригинала (для разового удаления сообщений бота)
+        const fwd = msg.forward_from_message_id || (msg.forward_origin && msg.forward_origin.message_id);
+        if (fwd) {
+          ctx.waitUntil(env.CONFIG_KV.put("fwd_orig_msg_id", String(fwd), { expirationTtl: 86400 }).catch(() => {}));
+        }
+        // и сырой апдейт чата РЭУ — для диагностики (ответ на сообщение бота несёт его номер)
+        if (String(msg.chat.id) === String(e.REU_CHAT_ID || "-214524208")) {
+          ctx.waitUntil(env.CONFIG_KV.put("last_update_raw", JSON.stringify(data).slice(0, 4000), { expirationTtl: 1800 }).catch(() => {}));
+        }
       }
       // бота добавили в чат с «РЭУ» в названии — запоминаем его id автоматически
       const mcm = data.my_chat_member;
