@@ -90,11 +90,15 @@ function buildPlain(plan) {
   return lines.join("\n");
 }
 
-function tomorrowStr(tz) {
+function dateStrIn(tz, offsetMs = 0) {
   const fmt = new Intl.DateTimeFormat("ru-RU", { timeZone: tz, day: "2-digit", month: "2-digit", year: "numeric" });
-  const p = fmt.formatToParts(new Date(Date.now() + 86400000));
+  const p = fmt.formatToParts(new Date(Date.now() + offsetMs));
   const d = Object.fromEntries(p.filter(x => x.type !== "literal").map(x => [x.type, x.value]));
   return `${d.day}.${d.month}.${d.year}`;
+}
+
+function tomorrowStr(tz) {
+  return dateStrIn(tz, 86400000);
 }
 
 function todayKey(tz) {
@@ -128,6 +132,83 @@ async function morningJob(env, dry = false) {
   await send(env, chat, MORNING, env.MORNING_TOPIC_ID);
   await env.CONFIG_KV.put(key, new Date().toISOString(), { expirationTtl: 172800 });
   return "morning ok";
+}
+
+// ===== РЭУ Кемерово: сообщение Карине о бригадах на дату =====
+// Формат блока неизменен: имена, чистый адрес, вк+домофоны, чердак\подвал, 10-17.
+// Берём только бригады с адресом «улица + номер дома» (НВКЗ/Шерегеш и т.п. пропускаем).
+const REU_GREETING = "Кариночка, привет!";
+const REU_CHANGED = "Кариночка у нас поменялось -";
+const REU_FIXED = ["вк+домофоны", "чердак\\подвал", "10-17"];
+
+function reuTargetDate(tz) {
+  const wd = new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "short" }).format(new Date());
+  if (wd === "Sat" || wd === "Sun") return null;
+  // в пятницу сообщение на понедельник
+  return dateStrIn(tz, wd === "Fri" ? 3 * 86400000 : 0);
+}
+
+function cleanAddr(addr) {
+  return addr
+    .replace(/\([^)]*\)/g, " ")   // пометки в скобках
+    .replace(/\+.*/g, " ")        // всё после «+»
+    .replace(/\?+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim()
+    .replace(/[,;:.-]+$/, "")
+    .trim();
+}
+
+function isStreetAddr(addr) {
+  return /\d/.test(addr) && /[а-яёa-z]{3,}/i.test(addr);
+}
+
+function buildReuMessage(plan) {
+  const blocks = [];
+  for (const it of plan.items) {
+    const names = (it.names || "").trim();
+    const addr = cleanAddr(it.addr || "");
+    if (!names || !addr || !isStreetAddr(addr)) continue;
+    blocks.push([names, addr, ...REU_FIXED].join("\n"));
+  }
+  if (!blocks.length) return "";
+  return `${REU_GREETING}\nна ${plan.date}\n\n` + blocks.join("\n\n");
+}
+
+async function reuSendJob(env, dry = false, dateOverride) {
+  const chat = env.REU_CHAT_ID;
+  if (!chat && !dry) return "нет чата РЭУ (зайдите в чат «Вопросы РЭУ Кемерово» и напишите /setreu)";
+  const tz = env.TIMEZONE || "Asia/Novokuznetsk";
+  const dateStr = dateOverride || reuTargetDate(tz);
+  if (!dateStr) return "weekend skip";
+  const plan = await getPlan(env, dateStr);
+  const text = buildReuMessage(plan);
+  if (!text) return `РЭУ: на ${dateStr} бригад с адресами нет — не отправляю`;
+  if (dry) return `[dry-run] ${dateStr} → chat ${chat || "не задан"}:\n${text}`;
+  await send(env, chat, text, env.REU_TOPIC_ID);
+  await env.CONFIG_KV.put(`reu_msg:${dateStr}`, text, { expirationTtl: 432000 });
+  return `reu ok ${dateStr}`;
+}
+
+async function reuCheckJob(env, dry = false) {
+  const chat = env.REU_CHAT_ID;
+  if (!chat && !dry) return "нет чата РЭУ";
+  const tz = env.TIMEZONE || "Asia/Novokuznetsk";
+  const dateStr = reuTargetDate(tz);
+  if (!dateStr) return "weekend skip";
+  const key = `reu_msg:${dateStr}`;
+  const plan = await getPlan(env, dateStr);
+  const text = buildReuMessage(plan);
+  if (!text) return `РЭУ: на ${dateStr} бригад с адресами нет`;
+  const prev = await env.CONFIG_KV.get(key);
+  if (prev === text) return "РЭУ: без изменений";
+  let out;
+  if (prev) out = `${REU_CHANGED}\n\nБЫЛО:\n${prev}\n\nСТАЛО:\n${text}`;
+  else out = `${REU_CHANGED}\n\nСТАЛО:\n${text}`;
+  if (dry) return `[dry-run]\n${out}`;
+  await send(env, chat, out, env.REU_TOPIC_ID);
+  await env.CONFIG_KV.put(key, text, { expirationTtl: 432000 });
+  return `reu change sent ${dateStr}`;
 }
 
 // ===== Память чата =====
@@ -336,6 +417,19 @@ async function handleCmd(env, msg) {
     if (topic) await env.CONFIG_KV.put("morning_topic_id", String(topic));
     return reply(`Утро: chat ${chatId}${topic ? ` topic ${topic}` : ""}`);
   }
+  if (cmd === "/setreu") {
+    await env.CONFIG_KV.put("reu_chat_id", String(chatId));
+    if (topic) await env.CONFIG_KV.put("reu_topic_id", String(topic));
+    return reply(`РЭУ: chat ${chatId}${topic ? ` topic ${topic}` : ""}`);
+  }
+  if (cmd === "/reu") {
+    // превью сообщения Карине на дату (по умолчанию — на ту, что ушла бы сегодня)
+    const tz = env.TIMEZONE || "Asia/Novokuznetsk";
+    const argDate = text.split(/\s/).slice(1).join(" ").trim();
+    const dateStr = /^\d{2}\.\d{2}\.\d{4}$/.test(argDate) ? argDate : (reuTargetDate(tz) || dateStrIn(tz, 0));
+    const plan = await getPlan(env, dateStr);
+    return reply(buildReuMessage(plan) || `РЭУ: на ${dateStr} бригад с адресами нет`);
+  }
   if (cmd === "/chatid") {
     return reply(`chat ${chatId}${topic ? ` topic ${topic}` : ""}`);
   }
@@ -384,10 +478,14 @@ async function loadEnv(env) {
   const mc = await kv.get("morning_chat_id");
   const pt = await kv.get("planning_topic_id");
   const mt = await kv.get("morning_topic_id");
+  const rc = await kv.get("reu_chat_id");
+  const rt = await kv.get("reu_topic_id");
   if (pc) e.CHAT_PLANNING_ID = pc;
   if (mc) e.CHAT_MORNING_ID = mc;
   if (pt) e.PLANNING_TOPIC_ID = pt;
   if (mt) e.MORNING_TOPIC_ID = mt;
+  if (rc) e.REU_CHAT_ID = rc;
+  if (rt) e.REU_TOPIC_ID = rt;
   return e;
 }
 
@@ -396,6 +494,14 @@ export default {
     const e = await loadEnv(env);
     if (event.cron === "0 11 * * *") await eveningJob(e);
     if (event.cron === "0 2 * * 1-5") await morningJob(e);
+    // 07-11 UTC = 14-18 Кемерово: в 14:00 отправка РЭУ, дальше каждый час проверка изменений
+    if (event.cron === "0 7-11 * * *") {
+      const h = Number(new Intl.DateTimeFormat("en-GB", {
+        timeZone: e.TIMEZONE || "Asia/Novokuznetsk", hour: "2-digit", hour12: false,
+      }).format(new Date()));
+      if (h === 14) await reuSendJob(e);
+      else if (h >= 15 && h <= 18) await reuCheckJob(e);
+    }
   },
 
   async fetch(request, env, ctx) {
@@ -410,15 +516,27 @@ export default {
         // отвечаем Telegram мгновенно, вся работа — в фоне (иначе ретраи вебхука задвоят ответы)
         ctx.waitUntil(processUpdate(e, msg).catch(err => console.error("processUpdate:", err)));
       }
+      // бота добавили в чат с «РЭУ» в названии — запоминаем его id автоматически
+      const mcm = data.my_chat_member;
+      if (mcm && mcm.chat && /РЭУ/i.test(mcm.chat.title || "")) {
+        ctx.waitUntil(env.CONFIG_KV.put("reu_chat_id", String(mcm.chat.id)).catch(() => {}));
+      }
       return new Response("ok");
     }
 
     const dry = url.searchParams.get("dry") === "1";
+    const dryDate = url.searchParams.get("date") || undefined;
     if (url.pathname === "/cron/evening" && request.headers.get("Authorization") === `Bearer ${env.CRON_SECRET}`) {
       return new Response(await eveningJob(await loadEnv(env), dry));
     }
     if (url.pathname === "/cron/morning" && request.headers.get("Authorization") === `Bearer ${env.CRON_SECRET}`) {
       return new Response(await morningJob(await loadEnv(env), dry));
+    }
+    if (url.pathname === "/cron/reu" && request.headers.get("Authorization") === `Bearer ${env.CRON_SECRET}`) {
+      return new Response(await reuSendJob(await loadEnv(env), dry, dryDate));
+    }
+    if (url.pathname === "/cron/reu-check" && request.headers.get("Authorization") === `Bearer ${env.CRON_SECRET}`) {
+      return new Response(await reuCheckJob(await loadEnv(env), dry));
     }
 
     // диагностика ИИ: какая модель реально отвечает (Bearer CRON_SECRET)
