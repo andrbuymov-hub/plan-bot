@@ -1,5 +1,6 @@
 @echo off
 chcp 65001 >nul
-cd /d "%~dp0"
-set TELEGRAM_API_URL=
-"%LOCALAPPDATA%\Programs\Python\Python312\python.exe" run_cron.py evening >> cron.log 2>&1
+rem Резерв: если CF-cron не сработал, дёргаем воркер напрямую (дедуп в воркере не даст задвоить)
+echo [%date% %time%] evening: >> cron.log
+curl --noproxy "*" -s -H "Authorization: Bearer plan-bot-cron-secret-change-me" "https://plan-bot.cooing-system.workers.dev/cron/evening" >> cron.log 2>&1
+echo. >> cron.log

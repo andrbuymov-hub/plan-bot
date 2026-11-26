@@ -6,7 +6,10 @@ const EXTRACT_PROMPT =
   "даты и сроки, адреса и объекты, номера телефонов и договоров, договорённости и назначения (кто что обещал), " +
   "задачи и изменения планов. НЕ сохраняй: приветствия, шутки, эмоции, вопросы, обсуждения, общую болтовню. " +
   "Если важных фактов нет — ответь ровно одним словом: НЕТ. " +
-  "Иначе выведи каждый факт отдельной короткой строкой, без нумерации и пояснений.";
+  "Иначе выведи каждый факт ОТДЕЛЬНОЙ строкой, где строка — самодостаточная запись со всеми деталями: " +
+  "кто, что, когда (дата полностью), где (адрес полностью). Не разрывай один факт на несколько строк " +
+  "и не отрывай дату или адрес от остального факта. Используй только слова из сообщения, ничего не додумывай. " +
+  "Без нумерации и пояснений.";
 
 const ANSWER_PROMPT =
   "Ты — бот-помощник в рабочем чате. Тебе даны: ПАМЯТЬ (важные факты из переписки) и ПОСЛЕДНИЕ СООБЩЕНИЯ. " +
@@ -98,21 +101,32 @@ function todayKey(tz) {
   return new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(new Date());
 }
 
-async function eveningJob(env) {
+async function eveningJob(env, dry = false) {
   const chat = env.CHAT_PLANNING_ID;
   if (!chat) return "no planning chat";
-  const plan = await getPlan(env, tomorrowStr(env.TIMEZONE || "Asia/Novokuznetsk"));
-  await send(env, chat, buildPlain(plan), env.PLANNING_TOPIC_ID);
-  return `evening ok ${plan.date}`;
+  const dateStr = tomorrowStr(env.TIMEZONE || "Asia/Novokuznetsk");
+  // дедуп: чтобы cron CF + локальный батник / ручной запуск не задвоили план
+  const key = `plan_sent:${dateStr}`;
+  if (!dry && (await env.CONFIG_KV.get(key))) return `evening: план на ${dateStr} уже отправлен`;
+  const plan = await getPlan(env, dateStr);
+  const text = buildPlain(plan);
+  if (dry) return `[dry-run] ${dateStr} → chat ${chat} topic ${env.PLANNING_TOPIC_ID || "-"}:\n${text}`;
+  await send(env, chat, text, env.PLANNING_TOPIC_ID);
+  await env.CONFIG_KV.put(key, new Date().toISOString(), { expirationTtl: 172800 });
+  return `evening ok ${dateStr}`;
 }
 
-async function morningJob(env) {
+async function morningJob(env, dry = false) {
   const chat = env.CHAT_MORNING_ID;
   if (!chat) return "no morning chat";
   const tz = env.TIMEZONE || "Asia/Novokuznetsk";
   const wd = new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "short" }).format(new Date());
   if (wd === "Sat" || wd === "Sun") return "weekend skip";
+  const key = `morning_sent:${todayKey(tz)}`;
+  if (!dry && (await env.CONFIG_KV.get(key))) return `morning: сегодня уже отправлено`;
+  if (dry) return `[dry-run] ${MORNING} → chat ${chat} topic ${env.MORNING_TOPIC_ID || "-"}`;
   await send(env, chat, MORNING, env.MORNING_TOPIC_ID);
+  await env.CONFIG_KV.put(key, new Date().toISOString(), { expirationTtl: 172800 });
   return "morning ok";
 }
 
@@ -124,12 +138,36 @@ function displayName(from) {
   return from.first_name || String(from.id);
 }
 
+// Llama-3.1-8b-instruct-fp8 отключили в Cloudflare ~19.11.2026, поэтому
+// цепочка: если модель отвалилась (депрекация) — автоматически берём следующую
+const AI_FALLBACKS = [
+  "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+  "@cf/zai-org/glm-4.7-flash",
+  "@cf/meta/llama-4-scout-17b-16e-instruct",
+];
+let workingModel = null; // кэш удачной модели на жизнь изолята
+
 async function aiRun(env, messages, maxTokens) {
-  const model = env.AI_MODEL || "@cf/meta/llama-3.1-8b-instruct-fp8";
-  const res = await env.AI.run(model, { messages, max_tokens: maxTokens });
-  // разные модели отдают ответ в разных форматах
-  const text = (res && (res.response || (res.choices && res.choices[0] && res.choices[0].message && res.choices[0].message.content))) || "";
-  return String(text).trim();
+  const primary = env.AI_MODEL || AI_FALLBACKS[0];
+  const chain = workingModel
+    ? [...new Set([workingModel, primary, ...AI_FALLBACKS])]
+    : [...new Set([primary, ...AI_FALLBACKS])];
+  for (const model of chain) {
+    try {
+      const res = await env.AI.run(model, { messages, max_tokens: maxTokens });
+      // разные модели отдают ответ в разных форматах
+      const text = (res && (res.response || (res.choices && res.choices[0] && res.choices[0].message && res.choices[0].message.content))) || "";
+      const out = String(text).trim();
+      if (out) {
+        if (model !== workingModel) console.log("aiRun switched to model:", model);
+        workingModel = model;
+        return out;
+      }
+    } catch (e) {
+      console.error(`aiRun ${model} failed:`, (e && e.message) || e);
+    }
+  }
+  return "";
 }
 
 async function saveMessage(env, msg) {
@@ -185,7 +223,7 @@ async function extractFacts(env, msg) {
     const out = await aiRun(env, [
       { role: "system", content: EXTRACT_PROMPT },
       { role: "user", content: `Автор: ${displayName(msg.from)}\nСообщение: ${text}` },
-    ], 150);
+    ], 250);
     if (!out) return;
     const author = displayName(msg.from);
     const now = Math.floor(Date.now() / 1000);
@@ -375,11 +413,22 @@ export default {
       return new Response("ok");
     }
 
+    const dry = url.searchParams.get("dry") === "1";
     if (url.pathname === "/cron/evening" && request.headers.get("Authorization") === `Bearer ${env.CRON_SECRET}`) {
-      return new Response(await eveningJob(await loadEnv(env)));
+      return new Response(await eveningJob(await loadEnv(env), dry));
     }
     if (url.pathname === "/cron/morning" && request.headers.get("Authorization") === `Bearer ${env.CRON_SECRET}`) {
-      return new Response(await morningJob(await loadEnv(env)));
+      return new Response(await morningJob(await loadEnv(env), dry));
+    }
+
+    // диагностика ИИ: какая модель реально отвечает (Bearer CRON_SECRET)
+    if (url.pathname === "/ai-test" && request.headers.get("Authorization") === `Bearer ${env.CRON_SECRET}`) {
+      const e = await loadEnv(env);
+      const out = await aiRun(e, [
+        { role: "system", content: "Ты — полезный бот-помощник. Отвечай по-русски, кратко." },
+        { role: "user", content: "Скажи одним коротким предложением, что ты на связи и готов отвечать на вопросы рабочего чата." },
+      ], 120);
+      return new Response(JSON.stringify({ ok: Boolean(out), model: workingModel || env.AI_MODEL || AI_FALLBACKS[0], output: out }, null, 2), { headers: { "Content-Type": "application/json; charset=utf-8" } });
     }
 
     return new Response("not found", { status: 404 });

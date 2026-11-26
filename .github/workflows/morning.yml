@@ -1,8 +1,9 @@
 name: Morning greeting
 
+# Расписание снято: шлёт теперь cron Cloudflare (worker-cloud.js, 2:00 UTC пн-пт).
+# GitHub Actions опаздывал на часы и дублировал ночные отправки.
+# Ручной запуск оставлен (Actions → Morning greeting → Run workflow).
 on:
-  schedule:
-    - cron: "0 2 * * 1-5"
   workflow_dispatch:
 
 jobs:

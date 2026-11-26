@@ -3,9 +3,10 @@ main = "worker-cloud.js"
 compatibility_date = "2024-01-01"
 workers_dev = true
 
-# Cron на free CF недоступен — расписание через GitHub Actions или cron-job.org
-# [triggers]
-# crons = ["0 11 * * *", "0 2 * * 1-5"]
+# Cron-триггеры бесплатного CF работают (до 3 на воркер, 10ms CPU):
+# 11:00 UTC = 18:00 Кемерово (план на завтра), 2:00 UTC пн-пт = 9:00 Кемерово (приветствие)
+[triggers]
+crons = ["0 11 * * *", "0 2 * * 1-5"]
 
 [[kv_namespaces]]
 binding = "CONFIG_KV"
@@ -27,5 +28,5 @@ CHAT_PLANNING_ID = "-1002909461166"
 CHAT_MORNING_ID = "-1002909461166"
 PLANNING_TOPIC_ID = "9081"
 CRON_SECRET = "plan-bot-cron-secret-change-me"
-AI_MODEL = "@cf/meta/llama-3.1-8b-instruct-fp8"
+AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 BOT_USERNAME = "Vafikk_bot"

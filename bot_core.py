@@ -7,7 +7,6 @@ import os
 import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from urllib.request import urlopen
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -99,8 +98,12 @@ def fetch_sheet(sheet_id: str, sheet_gid: str) -> list[list[str]]:
         f"https://docs.google.com/spreadsheets/d/{sheet_id}/"
         f"gviz/tq?tqx=out:csv&gid={sheet_gid}"
     )
-    with urlopen(url, timeout=30) as resp:
-        return list(csv.reader(io.StringIO(resp.read().decode("utf-8"))))
+    # trust_env=False: игнорировать системные HTTP_PROXY/ALL_PROXY
+    # (мёртвый локальный прокси ронял urlopen с ConnectionRefusedError)
+    with httpx.Client(timeout=30, trust_env=False) as client:
+        resp = client.get(url)
+        resp.raise_for_status()
+        return list(csv.reader(io.StringIO(resp.text)))
 
 
 def get_plan(sheet_id: str, sheet_gid: str, target: date) -> dict:
