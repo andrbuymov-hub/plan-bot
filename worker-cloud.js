@@ -231,6 +231,8 @@ function objAddrKey(addr) {
 
 async function objMissing(env, chatId, dateStr) {
   const plan = await getPlan(env, dateStr);
+  // «базовые» адреса (уже заведённые до подключения бота) не запрашиваем никогда
+  const base = new Set(JSON.parse((await env.CONFIG_KV.get("obj_base")) || "[]"));
   const out = [];
   const seen = new Set();
   for (const it of plan.items) {
@@ -239,7 +241,7 @@ async function objMissing(env, chatId, dateStr) {
     const key = objAddrKey(raw);
     if (!key.house || !key.stems.length) continue;
     const dedup = key.house + "|" + key.stems.join(",");
-    if (seen.has(dedup)) continue;
+    if (seen.has(dedup) || base.has(dedup)) continue;
     seen.add(dedup);
     let known = false;
     if (chatId) {
