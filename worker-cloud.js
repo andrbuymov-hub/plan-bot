@@ -215,6 +215,91 @@ async function reuCheckJob(env, dry = false) {
   return `reu change sent ${dateStr}`;
 }
 
+// ===== Обьекты строительства домофонии: «заведите пожалуйста» по новым адресам =====
+// Бот помнит переписку чата объектов (с момента подключения). Если адреса из плана
+// на дату в чате никто не упоминал — просит завести объект, адрес дословно из таблицы.
+function objAddrKey(addr) {
+  const words = cleanAddr(addr).toLowerCase().replace(/ё/g, "е").split(/[^0-9a-zа-я]+/).filter(Boolean);
+  let house = "";
+  for (let i = words.length - 1; i >= 0; i--) {
+    if (/\d/.test(words[i])) { house = words[i]; break; }
+  }
+  const stop = new Set(["г", "город", "кемерово", "ул", "улица", "пр", "проспект", "прт", "д", "дом", "к", "корп", "корпус", "мкр", "микрорайон", "пос"]);
+  const stems = words.filter(w => !/\d/.test(w) && w.length >= 5 && !stop.has(w)).map(w => w.slice(0, 5));
+  return { house, stems };
+}
+
+async function objMissing(env, chatId, dateStr) {
+  const plan = await getPlan(env, dateStr);
+  const out = [];
+  const seen = new Set();
+  for (const it of plan.items) {
+    const raw = (it.addr || "").trim();
+    if (!it.names || !raw || !isStreetAddr(cleanAddr(raw))) continue;
+    const key = objAddrKey(raw);
+    if (!key.house || !key.stems.length) continue;
+    const dedup = key.house + "|" + key.stems.join(",");
+    if (seen.has(dedup)) continue;
+    seen.add(dedup);
+    let known = false;
+    if (chatId) {
+      // «заведён» = в памяти чата встречались номер дома и улица из адреса
+      const r = await env.DB.prepare(
+        "SELECT text_s FROM messages WHERE chat_id = ? AND text_s LIKE ? LIMIT 30"
+      ).bind(chatId, `%${key.house}%`).all();
+      for (const row of (r.results || [])) {
+        if (key.stems.some(st => row.text_s.includes(st))) { known = true; break; }
+      }
+    }
+    if (!known) out.push({ raw, key });
+  }
+  return out;
+}
+
+async function objSendJob(env, dry = false, dateOverride) {
+  const chat = env.OBJ_CHAT_ID;
+  if (!chat && !dry) return "нет чата объектов (/setobj в чате «Обьекты строительства домофонии»)";
+  const tz = env.TIMEZONE || "Asia/Novokuznetsk";
+  const dateStr = dateOverride || reuTargetDate(tz);
+  if (!dateStr) return "weekend skip";
+  const missing = await objMissing(env, chat, dateStr);
+  if (!missing.length) return `Объекты: на ${dateStr} все адреса уже есть в памяти чата`;
+  const text = "заведите пожалуйста\n" + missing.map(m => m.raw).join("\n");
+  if (dry) return `[dry-run] ${dateStr} → chat ${chat || "не задан"}:\n${text}`;
+  const sent = await send(env, chat, text);
+  const reqKey = `obj_req:${dateStr}`;
+  const req = JSON.parse((await env.CONFIG_KV.get(reqKey)) || "[]");
+  for (const m of missing) if (!req.includes(m.key.house)) req.push(m.key.house);
+  await env.CONFIG_KV.put(reqKey, JSON.stringify(req), { expirationTtl: 432000 });
+  if (sent && sent.message_id) {
+    await env.CONFIG_KV.put(`obj_msgid:${dateStr}`, String(sent.message_id), { expirationTtl: 432000 });
+  }
+  return `obj ok ${dateStr}: запрошено адресов — ${missing.length}`;
+}
+
+async function objCheckJob(env, dry = false) {
+  const chat = env.OBJ_CHAT_ID;
+  if (!chat && !dry) return "нет чата объектов";
+  const tz = env.TIMEZONE || "Asia/Novokuznetsk";
+  const dateStr = reuTargetDate(tz);
+  if (!dateStr) return "weekend skip";
+  const missing = await objMissing(env, chat, dateStr);
+  if (!missing.length) return "Объекты: без изменений";
+  const reqKey = `obj_req:${dateStr}`;
+  const req = new Set(JSON.parse((await env.CONFIG_KV.get(reqKey)) || "[]"));
+  const fresh = missing.filter(m => !req.has(m.key.house));
+  if (!fresh.length) return "Объекты: новых адресов нет";
+  const text = "заведите пожалуйста\n" + fresh.map(m => m.raw).join("\n");
+  if (dry) return `[dry-run] ${dateStr}:\n${text}`;
+  const sent = await send(env, chat, text);
+  for (const m of fresh) req.add(m.key.house);
+  await env.CONFIG_KV.put(reqKey, JSON.stringify([...req]), { expirationTtl: 432000 });
+  if (sent && sent.message_id) {
+    await env.CONFIG_KV.put(`obj_msgid:${dateStr}`, String(sent.message_id), { expirationTtl: 432000 });
+  }
+  return `obj check ok ${dateStr}: +${fresh.length} адрес(ов)`;
+}
+
 // ===== Память чата =====
 
 function displayName(from) {
@@ -429,6 +514,21 @@ async function handleCmd(env, msg) {
     if (topic) await env.CONFIG_KV.put("reu_topic_id", String(topic));
     return reply(`РЭУ: chat ${chatId}${topic ? ` topic ${topic}` : ""}`);
   }
+  if (cmd === "/setobj") {
+    await env.CONFIG_KV.put("obj_chat_id", String(chatId));
+    return reply(`Объекты: chat ${chatId}`);
+  }
+  if (cmd === "/delobj") {
+    const tz = env.TIMEZONE || "Asia/Novokuznetsk";
+    const argDate = text.split(/\s/).slice(1).join(" ").trim();
+    const dateStr = /^\d{2}\.\d{2}\.\d{4}$/.test(argDate) ? argDate : reuTargetDate(tz);
+    if (!dateStr) return reply("Выходной — сообщение не отправлялось");
+    const mid = await env.CONFIG_KV.get(`obj_msgid:${dateStr}`);
+    if (!mid) return reply(`Нет сохранённого номера сообщения на ${dateStr}`);
+    const r = await tg(env, "deleteMessage", { chat_id: Number(env.OBJ_CHAT_ID), message_id: Number(mid) });
+    await env.CONFIG_KV.delete(`obj_msgid:${dateStr}`);
+    return reply(r && r.ok ? `Удалил сообщение на ${dateStr}` : `Не смог удалить: ${(r && r.description) || "ошибка"}`);
+  }
   if (cmd === "/reu") {
     // превью сообщения Карине на дату (по умолчанию — на ту, что ушла бы сегодня)
     const tz = env.TIMEZONE || "Asia/Novokuznetsk";
@@ -499,12 +599,14 @@ async function loadEnv(env) {
   const mt = await kv.get("morning_topic_id");
   const rc = await kv.get("reu_chat_id");
   const rt = await kv.get("reu_topic_id");
+  const oc = await kv.get("obj_chat_id");
   if (pc) e.CHAT_PLANNING_ID = pc;
   if (mc) e.CHAT_MORNING_ID = mc;
   if (pt) e.PLANNING_TOPIC_ID = pt;
   if (mt) e.MORNING_TOPIC_ID = mt;
   if (rc) e.REU_CHAT_ID = rc;
   if (rt) e.REU_TOPIC_ID = rt;
+  if (oc) e.OBJ_CHAT_ID = oc;
   return e;
 }
 
@@ -513,13 +615,18 @@ export default {
     const e = await loadEnv(env);
     if (event.cron === "0 11 * * *") await eveningJob(e);
     if (event.cron === "0 2 * * 1-5") await morningJob(e);
-    // 07-11 UTC = 14-18 Кемерово: в 14:00 отправка РЭУ, дальше каждый час проверка изменений
+    // 07-11 UTC = 14-18 Кемерово: в 14:00 отправки РЭУ и объектов, дальше каждый час проверка изменений
     if (event.cron === "0 7-11 * * *") {
       const h = Number(new Intl.DateTimeFormat("en-GB", {
         timeZone: e.TIMEZONE || "Asia/Novokuznetsk", hour: "2-digit", hour12: false,
       }).format(new Date()));
-      if (h === 14) await reuSendJob(e);
-      else if (h >= 15 && h <= 18) await reuCheckJob(e);
+      if (h === 14) {
+        await reuSendJob(e);
+        await objSendJob(e);
+      } else if (h >= 15 && h <= 18) {
+        await reuCheckJob(e);
+        await objCheckJob(e);
+      }
     }
   },
 
@@ -544,10 +651,16 @@ export default {
           ctx.waitUntil(env.CONFIG_KV.put("last_update_raw", JSON.stringify(data).slice(0, 4000), { expirationTtl: 1800 }).catch(() => {}));
         }
       }
-      // бота добавили в чат с «РЭУ» в названии — запоминаем его id автоматически
+      // бота добавили в чат с «РЭУ» или «Обьекты… домофонии» в названии — запоминаем id
       const mcm = data.my_chat_member;
-      if (mcm && mcm.chat && /РЭУ/i.test(mcm.chat.title || "")) {
-        ctx.waitUntil(env.CONFIG_KV.put("reu_chat_id", String(mcm.chat.id)).catch(() => {}));
+      if (mcm && mcm.chat) {
+        const title = mcm.chat.title || "";
+        if (/РЭУ/i.test(title)) {
+          ctx.waitUntil(env.CONFIG_KV.put("reu_chat_id", String(mcm.chat.id)).catch(() => {}));
+        }
+        if (/об[ъь]ект/i.test(title) && /домофон/i.test(title)) {
+          ctx.waitUntil(env.CONFIG_KV.put("obj_chat_id", String(mcm.chat.id)).catch(() => {}));
+        }
       }
       return new Response("ok");
     }
@@ -565,6 +678,12 @@ export default {
     }
     if (url.pathname === "/cron/reu-check" && request.headers.get("Authorization") === `Bearer ${env.CRON_SECRET}`) {
       return new Response(await reuCheckJob(await loadEnv(env), dry));
+    }
+    if (url.pathname === "/cron/obj" && request.headers.get("Authorization") === `Bearer ${env.CRON_SECRET}`) {
+      return new Response(await objSendJob(await loadEnv(env), dry, dryDate));
+    }
+    if (url.pathname === "/cron/obj-check" && request.headers.get("Authorization") === `Bearer ${env.CRON_SECRET}`) {
+      return new Response(await objCheckJob(await loadEnv(env), dry));
     }
 
     // диагностика ИИ: какая модель реально отвечает (Bearer CRON_SECRET)
