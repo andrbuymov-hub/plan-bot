@@ -145,8 +145,8 @@ const REU_FIXED = ["вк+домофоны", "чердак\\подвал", "10-17
 function reuTargetDate(tz) {
   const wd = new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "short" }).format(new Date());
   if (wd === "Sat" || wd === "Sun") return null;
-  // в пятницу сообщение на понедельник
-  return dateStrIn(tz, wd === "Fri" ? 3 * 86400000 : 0);
+  // не день в день: сегодня шлём ЗАВТРАШНИЕ адреса, в пятницу — на понедельник
+  return dateStrIn(tz, (wd === "Fri" ? 3 : 1) * 86400000);
 }
 
 function cleanAddr(addr) {
@@ -224,8 +224,8 @@ function objAddrKey(addr) {
   for (let i = words.length - 1; i >= 0; i--) {
     if (/\d/.test(words[i])) { house = words[i]; break; }
   }
-  const stop = new Set(["г", "город", "кемерово", "ул", "улица", "пр", "проспект", "прт", "д", "дом", "к", "корп", "корпус", "мкр", "микрорайон", "пос"]);
-  const stems = words.filter(w => !/\d/.test(w) && w.length >= 5 && !stop.has(w)).map(w => w.slice(0, 5));
+  const stop = new Set(["г", "город", "кемерово", "ул", "улица", "пр", "проспект", "прт", "д", "дом", "к", "корп", "корпус", "мкр", "микрорайон", "пос", "б", "бул", "бульвар", "пер", "переулок"]);
+  const stems = [...new Set(words.filter(w => !/\d/.test(w) && w.length >= 5 && !stop.has(w)).map(w => w.slice(0, 5)))].sort();
   return { house, stems };
 }
 
@@ -273,10 +273,22 @@ async function objSendJob(env, dry = false, dateOverride) {
   const req = JSON.parse((await env.CONFIG_KV.get(reqKey)) || "[]");
   for (const m of missing) if (!req.includes(m.key.house)) req.push(m.key.house);
   await env.CONFIG_KV.put(reqKey, JSON.stringify(req), { expirationTtl: 432000 });
+  // запрошенные адреса запоминаем навсегда — не дублируем каждый день
+  await rememberObjBase(env, missing);
   if (sent && sent.message_id) {
     await env.CONFIG_KV.put(`obj_msgid:${dateStr}`, String(sent.message_id), { expirationTtl: 432000 });
   }
   return `obj ok ${dateStr}: запрошено адресов — ${missing.length}`;
+}
+
+async function rememberObjBase(env, missing) {
+  const base = new Set(JSON.parse((await env.CONFIG_KV.get("obj_base")) || "[]"));
+  let grew = false;
+  for (const m of missing) {
+    const k = m.key.house + "|" + m.key.stems.join(",");
+    if (!base.has(k)) { base.add(k); grew = true; }
+  }
+  if (grew) await env.CONFIG_KV.put("obj_base", JSON.stringify([...base]));
 }
 
 async function objCheckJob(env, dry = false) {
@@ -296,6 +308,8 @@ async function objCheckJob(env, dry = false) {
   const sent = await send(env, chat, text);
   for (const m of fresh) req.add(m.key.house);
   await env.CONFIG_KV.put(reqKey, JSON.stringify([...req]), { expirationTtl: 432000 });
+  // запрошенные адреса запоминаем навсегда — не дублируем каждый день
+  await rememberObjBase(env, fresh);
   if (sent && sent.message_id) {
     await env.CONFIG_KV.put(`obj_msgid:${dateStr}`, String(sent.message_id), { expirationTtl: 432000 });
   }
